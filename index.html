@@ -331,7 +331,7 @@ Eng.analyse = function (dt, wantPitch) {
   for (i = 0; i < E.cbins.length; i++) { var dc = db[E.cbins[i]]; if (!(dc > -140)) continue; raw[E.cpc[i]] += E.cw[i] * Math.pow(10, dc / 20); }
   for (i = 0; i < 12; i++) if (raw[i] > mxr) mxr = raw[i];
   for (i = 0; i < 12; i++) F.chroma[i] += ((mxr > 0 ? raw[i] / mxr : 0) - F.chroma[i]) * 0.25;
-  if (S.mode === 'notes' && !F.silent) { E.anL.getFloatFrequencyData(E.dbL); F.peaks = findNotes(E.dbL, sr / E.NL, E.NL, db, binHz); } else F.peaks = [];
+  if (S.mode === 'notes' && !F.silent && !Net.live) { E.anL.getFloatFrequencyData(E.dbL); F.peaks = findNotes(E.dbL, sr / E.NL, E.NL, db, binHz); } else F.peaks = [];
   // voice pitch
   F.pitch.voiced = false;
   if (wantPitch && rmsDb > -50) {
@@ -686,13 +686,19 @@ function noteLabel(t, u, v, col, wpx) {
 /* Notes are drawn a moment after they start, once they prove to be real, and then filled in from where they began.
    nD counts how far the painting has moved, so a remembered nD can be turned back into a place on the canvas. */
 var nD = 0, mono = null;
-function resetNotes() { ntracks = []; mono = { pts: [], n: null, end: 0, endT: -9, leap: 0, ref: null, refT: -9 }; }
+var named = {};
+function resetNotes() { named = {}; ntracks = []; mono = { pts: [], n: null, end: 0, endT: -9, leap: 0, ref: null, refT: -9 }; }
 resetNotes();
-function backU(d) { var b = nD - d; if (S.layout === 'fill' || NEST) b = Math.min(b, head); return lead() - sgn() * b; }
+function backU(d) { var b = nD - d; if (NEST) b = Math.min(b, head); return lead() - sgn() * b; }
 function noteWpx() { return clamp(ext() * 0.9 / (NR.hi - NR.lo) * 0.85, 3, 10); }
 function inRange(n) { return n >= NR.lo && n <= NR.hi; } // notes outside the range are hidden, not pinned to its edge
 function noteBar(n, d0, d1, label) {
   if (!inRange(n)) return;
+  if (S.layout === 'fill' && nD - d0 > head) { // began before the sweep wrapped round to the left edge
+    var edge = nD - head;
+    if (d1 > edge) { noteBar(n, d0, edge, label); noteBar(n, edge, d1, false); return; }
+    d0 += W; d1 += W;
+  }
   var v = noteV(n), col = noteCol(n), w = noteWpx(), ua = backU(d0) - sgn() * 0.6, ub = backU(d1), k = WHEEL ? Math.max(1, Math.ceil(Math.abs(ub - ua) / 4)) : 1, i, x, y;
   if (d1 > d0) {
     g.lineCap = 'butt';
@@ -702,7 +708,8 @@ function noteBar(n, d0, d1, label) {
       g.globalCompositeOperation = 'source-over'; line(x, v, y, v, w, rgba(col, 1));
     }
   }
-  if (label) noteLabel({ n: n }, ua, v, col, w);
+  // skip the name when the same note was named just before
+  if (label && !(nD - named[n] < nD - d0 + 70)) { named[n] = d0; noteLabel({ n: n }, ua, v, col, w); }
 }
 function noteCurve(a, b) {
   if (!inRange(Math.round(a.m)) || !inRange(Math.round(b.m))) return;
@@ -711,6 +718,7 @@ function noteCurve(a, b) {
 }
 function noteStrokes(Fx, s, multi) { nD += s; if (multi) multiNotes(Fx, s); else monoNotes(Fx, s); }
 function multiNotes(Fx, s) {
+  if (Net.live) { netNotes(); return; }
   var now = tClock, keep = [], j, step = clamp(now - (multiNotes.at || 0), 0.004, 0.05); multiNotes.at = now;
   if (!Fx.silent) (Fx.peaks || []).forEach(function (d) {
     var best = null, bd = 0.75;
@@ -732,6 +740,70 @@ function multiNotes(Fx, s) {
   ntracks = keep;
 }
 var LOW_HOLD = 0.13, LOW_DRIFT = 0.5;
+/* Several notes, the accurate way: Spotify's Basic Pitch model in a background worker (see notes/README.md).
+   Its answers arrive a little late, so notes are drawn at a steady short delay behind the newest sound.
+   Until it has loaded, or if this device can't run it, the simpler detector above does the job. */
+var Net = { worker: null, state: 'off', live: false, tap: null, mute: null, id: 0, notes: {}, clock: [], lag: 0.45, upto: 0, drawn: 0 };
+var NOTES_HELP = 'Note lines: several notes at once. ';
+function netLoad() {
+  if (Net.state !== 'off' || !window.Worker) return;
+  Net.state = 'loading';
+  function fail() { Net.state = 'failed'; netStop(); if (Net.worker) Net.worker.terminate(); Net.worker = null; if (S.mode === 'notes') setStatus(NOTES_HELP + 'This device can\'t run the precise detector, so a simpler one is used.'); }
+  try { Net.worker = new Worker('notes/worker.js'); } catch (e) { fail(); return; }
+  setStatus(NOTES_HELP + 'Loading the precise detector. A simpler one is used until it is ready.');
+  Net.worker.onerror = fail;
+  Net.worker.onmessage = function (e) {
+    var m = e.data;
+    if (m.type === 'ready') { Net.state = 'ready'; if (S.mode === 'notes') setStatus(NOTES_HELP + 'Bars appear up to a second after the sound.'); netListen(); return; }
+    if (m.type === 'failed' || m.type === 'slow') { fail(); return; }
+    if (m.id !== Net.id) return;
+    if (!Net.live) { Net.live = true; Net.drawn = m.upto; ntracks = []; }
+    m.notes.forEach(function (x) {
+      var t = Net.notes[x.key];
+      if (!t) t = Net.notes[x.key] = { n: x.n, t0: x.t0, at: x.t0, lab: false };
+      t.t1 = x.t1; if (x.end) t.end = true;
+    });
+    Net.upto = m.upto;
+  };
+}
+function netListen() {
+  if (Net.state !== 'ready' || !Eng.active || !Eng.node || S.mode !== 'notes' || Net.tap) return;
+  var c = Eng.ctx, id = ++Net.id, node = Eng.node;
+  Net.notes = {}; Net.clock = [];
+  if (!c.audioWorklet) return;
+  (c.tapReady = c.tapReady || c.audioWorklet.addModule('notes/tap.js')).then(function () {
+    if (id !== Net.id || node !== Eng.node) return;
+    var ch = new MessageChannel();
+    Net.tap = new AudioWorkletNode(c, 'note-tap', { channelCount: 1, channelCountMode: 'explicit' });
+    Net.mute = c.createGain(); Net.mute.gain.value = 0; node.connect(Net.tap); Net.tap.connect(Net.mute); Net.mute.connect(c.destination);
+    Net.worker.postMessage({ type: 'listen', id: id, sr: c.sampleRate, port: ch.port1 }, [ch.port1]);
+    Net.tap.port.postMessage({ port: ch.port2 }, [ch.port2]);
+  }).catch(function () {});
+}
+function netStop() {
+  Net.id++; Net.live = false; Net.notes = {};
+  if (Net.tap) { try { Eng.node.disconnect(Net.tap); } catch (e) {} Net.tap.disconnect(); Net.mute.disconnect(); Net.tap = null; if (Net.worker) Net.worker.postMessage({ type: 'stop' }); }
+}
+function netPlace(t) { // where the painting was at audio time t
+  var c = Net.clock, i = c.length - 1;
+  while (i > 0 && c[i - 1].t > t) i--;
+  if (i <= 0) return c.length ? c[0].d : nD;
+  var a = c[i - 1], b = c[i]; return b.t > a.t ? lerp(a.d, b.d, clamp((t - a.t) / (b.t - a.t), 0, 1)) : b.d;
+}
+function netNotes() {
+  var now = Eng.ctx.currentTime, k, t, c = Net.clock;
+  if (!c.length || now > c[c.length - 1].t) c.push({ t: now, d: nD }); else c[c.length - 1].d = nD;
+  while (c.length > 2 && now - c[0].t > 6) c.shift();
+  // follow the detector's delay slowly, so bars grow smoothly and don't jump with each answer
+  var late = now - Net.upto; Net.lag = late > Net.lag ? Math.min(3, late) : Net.lag + (late - Net.lag) * 0.002;
+  var to = Math.min(Net.upto, Math.max(Net.drawn, now - Net.lag)); Net.drawn = to;
+  for (k in Net.notes) {
+    t = Net.notes[k];
+    var b = Math.min(to, t.t1);
+    if (b > t.at) { noteBar(t.n, netPlace(t.at), netPlace(b), !t.lab); t.lab = true; t.at = b; }
+    if (t.end && t.at >= t.t1) delete Net.notes[k];
+  }
+}
 /* One voice: a thin curve follows the pitch all the time. A bar is added only where the pitch settles on a note. */
 function monoNotes(Fx, s) {
   var M = mono, now = tClock, P = M.pts, i, p, m, last = P[P.length - 1], on = false;
@@ -825,7 +897,7 @@ function ensureCtx() {
   return Eng.ctx.state === 'suspended' ? Eng.ctx.resume() : Promise.resolve();
 }
 function stopSource(msg) {
-  Eng.active = false;
+  netStop(); Eng.active = false;
   if (Eng.syn) { clearInterval(Eng.syn.timer); Eng.syn = null; }
   if (Eng.stream) { Eng.stream.getTracks().forEach(function (t) { try { t.stop(); } catch (e) {} }); Eng.stream = null; }
   if (Eng.el) { try { Eng.el.pause(); } catch (e) {} if (Eng.el.parentNode) Eng.el.parentNode.removeChild(Eng.el); Eng.el = null; }
@@ -843,6 +915,7 @@ function attach(node, monitor, label, btn) {
   var anL = Eng.ctx.createAnalyser(); anL.fftSize = Eng.NL; anL.smoothingTimeConstant = 0; Eng.anL = anL; node.connect(anL); // long window: tells neighbouring low notes apart
   node.connect(an); if (monitor) an.connect(Eng.ctx.destination);
   prepBins(); resetFeatures(); Eng.active = true; bStop.hidden = false;
+  if (S.mode === 'notes') { netLoad(); netListen(); }
   $(btn).classList.add('on'); setStatus(label);
 }
 function explain(e, kind) {
@@ -1081,7 +1154,8 @@ applyLayout();
 elMode.addEventListener('change', function () {
   S.mode = elMode.value; store.set('mode', S.mode); vtrack.has = false; resetNotes();
   if (S.mode === 'note1') setStatus('Note lines: sing, hum or whistle one note at a time. Each sustained note becomes a solid line.');
-  else if (S.mode === 'notes') setStatus('Note lines: several notes at once. Clearest with a few instruments; in a full mix, quieter notes get skipped.');
+  else if (S.mode === 'notes') { setStatus(NOTES_HELP + (Net.state === 'ready' ? 'Bars appear up to a second after the sound.' : '')); netLoad(); netListen(); }
+  if (S.mode !== 'notes') netStop();
 });
 var elRange = $('range'); elRange.value = S.range; if (!elRange.value) { S.range = 'wide'; elRange.value = 'wide'; } setRange(S.range);
 elRange.addEventListener('change', function () { S.range = elRange.value; store.set('range', S.range); setRange(S.range); resetNotes(); });
