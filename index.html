@@ -183,7 +183,7 @@ function makeF() {
 }
 var F = makeF();
 var Eng = {
-  ctx: null, an: null, node: null, stream: null, el: null, url: null, active: false, sr: 44100, N: 4096,
+  ctx: null, an: null, node: null, stream: null, el: null, url: null, active: false, sr: 44100, N: 4096, NL: 8192, anL: null, dbL: null,
   db: null, prev: null, td: null, yd: null, lo: [], hi: [], cbins: [], cpc: [], cw: [],
   bandHi: [-60, -60, -60, -60, -60], gHi: -60, fluxAvg: [0, 0, 0, 0, 0], lastOn: [0, 0, 0, 0, 0], clock: 0, ch: new Float32Array(12)
 };
@@ -199,34 +199,70 @@ function prepBins() {
     var n = 69 + 12 * Math.log2(i * binHz / 440), r = Math.round(n), dev = Math.abs(n - r);
     if (dev < 0.38) { E.cbins.push(i); E.cpc.push(((r % 12) + 12) % 12); E.cw.push(1 - dev / 0.38); }
   }
-  E.db = new Float32Array(E.N / 2); E.prev = new Float32Array(E.N / 2); E.prev.fill(-140);
+  E.dbL = new Float32Array(E.NL / 2); E.db = new Float32Array(E.N / 2); E.prev = new Float32Array(E.N / 2); E.prev.fill(-140);
   E.td = new Float32Array(E.N); E.yd = new Float32Array(1400);
   E.bandHi = [-60, -60, -60, -60, -60]; E.gHi = -60; E.fluxAvg = [0, 0, 0, 0, 0]; E.lastOn = [0, 0, 0, 0, 0];
 }
-function findPeaks(db, binHz, N) {
-  var lo = Math.max(2, Math.ceil(80 / binHz)), hi = Math.min(N / 2 - 2, Math.floor(4200 / binHz)), i, mx = -200;
+/* Several notes at once. Every real note also sounds overtones (2x, 3x, 4x ... its frequency), so spectrum
+   peaks are not notes. Score each semitone by how well a whole overtone series fits, take the best one,
+   remove its share of the spectrum, and repeat on what is left. */
+var HARM = 16;
+function peakList(db, binHz, N, fast, fastHz) {
+  var lo = Math.max(2, Math.floor(38 / binHz)), hi = Math.min(N / 2 - 2, Math.floor(6000 / binHz)), i, mx = -200, out = [];
   for (i = lo; i <= hi; i++) if (db[i] > mx) mx = db[i];
-  if (!(mx > -75)) return [];
-  var thr = Math.max(mx - 26, -85), c = [];
+  if (!(mx > -75)) return out;
+  var thr = Math.max(mx - 48, -95);
   for (i = lo; i <= hi; i++) {
-    var d = db[i];
-    if (d > thr && d > db[i - 1] && d >= db[i + 1]) {
-      var a = db[i - 1], cc = db[i + 1], den = a - 2 * d + cc, dl = 0;
-      if (den < -1e-6) dl = clamp(0.5 * (a - cc) / den, -0.5, 0.5);
-      var f = (i + dl) * binHz; c.push({ f: f, db: d, m: 69 + 12 * Math.log2(f / 440) });
+    var d = db[i], a = db[i - 1], c = db[i + 1];
+    if (d > thr && d > a && d >= c) {
+      var den = a - 2 * d + c, dl = den < -1e-6 ? clamp(0.5 * (a - c) / den, -0.5, 0.5) : 0, f = (i + dl) * binHz;
+      // the long window still holds sound that has just stopped, so check the short one too
+      var k = Math.round(f / fastHz); if (Math.max(fast[k - 1], fast[k], fast[k + 1]) < d - NOTE_GATE) continue;
+      out.push({ m: 69 + 12 * Math.log2(f / 440), a: Math.pow(10, (d - mx) / 20) });
     }
   }
-  var merged = [], acc = [];
-  c.forEach(function (p) { var l = merged[merged.length - 1]; if (l && Math.abs(p.m - l.m) < 0.6) { if (p.db > l.db) merged[merged.length - 1] = p; } else merged.push(p); });
-  merged.forEach(function (p) {
-    for (var j = 0; j < acc.length; j++) { var r = p.f / acc[j].f, k = Math.round(r); if (k >= 2 && k <= 6 && Math.abs(r - k) < 0.03 * k) return; }
-    acc.push(p);
-  });
-  acc.sort(function (x, y) { return y.db - x.db; });
-  return acc.slice(0, 6).map(function (p) { return { m: p.m, mag: clamp((p.db - thr) / (mx - thr + 1e-6), 0.25, 1) }; });
+  return out;
 }
+function findNotes(db, binHz, N, fast, fastHz) {
+  var pk = peakList(db, binHz, N, fast, fastHz), res = [], first = 0, n, h, j, it;
+  if (!pk.length) return res;
+  var at = [], lo = 28, hi = 96; // starts below the lowest drawn note, so deep bass isn't mistaken for the octave above
+  for (n = lo; n <= hi; n++) {
+    var row = [];
+    for (h = 1; h <= HARM; h++) {
+      var tm = n + 12 * Math.log2(h), b = -1, bd = h === 1 ? 0.5 : 0.45;
+      for (j = 0; j < pk.length; j++) { var dd = Math.abs(pk[j].m - tm); if (dd < bd) { bd = dd; b = j; } }
+      row.push(b);
+    }
+    at.push(row);
+  }
+  for (it = 0; it < NOTE_MAX; it++) {
+    var best = -1, bs = 0;
+    for (n = lo; n <= hi; n++) {
+      var r = at[n - lo], a1 = r[0] < 0 ? 0 : pk[r[0]].a, sc = 0;
+      if (a1 < (n < 55 ? 0.008 : 0.02)) continue;
+      for (h = 0; h < HARM; h++) if (r[h] >= 0) sc += Math.sqrt(pk[r[h]].a) * Math.pow(NOTE_DEC, h);
+      sc *= Math.min(1, (n < 55 ? NOTE_LOW : 0.35) + Math.sqrt(a1)); // low strings and bass have a weak fundamental
+      if (sc > bs) { bs = sc; best = n; }
+    }
+    if (best < 0) break;
+    if (!it) first = bs;
+    if (bs < first * NOTE_MIN) break;
+    var q = at[best - lo], amp = q.map(function (k) { return k < 0 ? 0 : pk[k].a; });
+    res.push({ m: pk[q[0]].m, n: best, mag: clamp(bs / first, 0.25, 1) });
+    for (h = 0; h < HARM; h++) {
+      if (q[h] < 0) continue;
+      // an overtone much louder than its neighbours probably has another note on top of it: leave the excess
+      var near = Math.max(h ? amp[h - 1] : amp[0], h + 1 < HARM ? amp[h + 1] : 0);
+      var take = h ? Math.min(amp[h], near * NOTE_ENV) : amp[0];
+      pk[q[h]].a = Math.max(0, pk[q[h]].a - take); if (pk[q[h]].a < amp[h] * 0.15) pk[q[h]].a = 0;
+    }
+  }
+  return res;
+}
+var NOTE_MIN = 0.4, NOTE_ENV = 1.3, NOTE_LOW = 0.7, NOTE_DEC = 0.8, NOTE_GATE = 9, NOTE_MAX = 8;
 function yin(buf, sr, out, fmax) {
-  var W = 1536, tauMin = Math.max(2, Math.floor(sr / fmax)), tauMax = Math.min(Math.floor(sr / 70), buf.length - W - 2, 1390);
+  var W = 1536, tauMin = Math.max(2, Math.floor(sr / fmax)), tauMax = Math.min(Math.floor(sr / 62), buf.length - W - 2, 1390);
   var d = Eng.yd, run = 0, tau = -1, tau0, i, s, x, t;
   d[0] = 1;
   for (t = 1; t <= tauMax; t++) {
@@ -291,13 +327,13 @@ Eng.analyse = function (dt, wantPitch) {
   for (i = 0; i < E.cbins.length; i++) { var dc = db[E.cbins[i]]; if (!(dc > -140)) continue; raw[E.cpc[i]] += E.cw[i] * Math.pow(10, dc / 20); }
   for (i = 0; i < 12; i++) if (raw[i] > mxr) mxr = raw[i];
   for (i = 0; i < 12; i++) F.chroma[i] += ((mxr > 0 ? raw[i] / mxr : 0) - F.chroma[i]) * 0.25;
-  if (S.mode === 'notes') F.peaks = findPeaks(db, binHz, N); else F.peaks = [];
+  if (S.mode === 'notes' && !F.silent) { E.anL.getFloatFrequencyData(E.dbL); F.peaks = findNotes(E.dbL, sr / E.NL, E.NL, db, binHz); } else F.peaks = [];
   // voice pitch
   F.pitch.voiced = false;
   if (wantPitch && rmsDb > -50) {
     var o = { f: 0, conf: 0 };
     var fmax = S.mode === 'note1' ? 2400 : 1100;
-    if (yin(td, sr, o, fmax) && o.f > 70 && o.f < fmax && o.conf > 0.78) { F.pitch.f = o.f; F.pitch.voiced = true; }
+    if (yin(td, sr, o, fmax) && o.f > 62 && o.f < fmax && o.conf > 0.78) { F.pitch.f = o.f; F.pitch.voiced = true; }
   }
   return F;
 };
@@ -639,28 +675,32 @@ function noteCol(n) {
 }
 function noteLabel(t, u, v, col, wpx) {
   XY(u, v); var lay = S.layout, ox = 4, oy = -(wpx / 2 + 7), al = 'left';
-  if (lay === 'left') { al = 'right'; ox = -3; } else if (lay === 'up') { al = 'center'; ox = 0; oy = -9; } else if (lay === 'down') { al = 'center'; ox = 0; oy = 10; }
+  if (lay === 'left' || lay === 'fill') { al = 'right'; ox = -3; oy = 0; } else if (lay === 'right') oy = 0; else if (lay === 'up') { al = 'center'; ox = 0; oy = -9; } else if (lay === 'down') { al = 'center'; ox = 0; oy = 10; }
   g.save(); g.globalCompositeOperation = 'source-over'; g.font = '600 11px Inter, system-ui, sans-serif'; g.textAlign = al; g.textBaseline = 'middle';
   g.fillStyle = rgba(mixc(col, WHITE, 0.55), 0.95); g.fillText(noteName(t.n), X + ox, Y + oy); g.restore();
 }
+function noteShown(t) { return t.cnt >= t.need && t.n >= NR.lo && t.n <= NR.hi; } // notes outside the range are hidden, not pinned to its edge
 function noteStrokes(Fx, s, multi) {
   var now = tClock, det = [], j;
   if (!Fx.silent) {
     if (multi) (Fx.peaks || []).forEach(function (p) { det.push({ m: p.m, mag: p.mag }); });
     else if (Fx.pitch.voiced) det.push({ m: 69 + 12 * Math.log2(Fx.pitch.f / 440), mag: clamp(Fx.vl, 0.3, 1) });
   }
+  // a single voice rarely leaps over an octave, so such a leap must hold a little longer before it is drawn
+  function jump(m) { return noteStrokes.at != null && now - noteStrokes.at < 1 && Math.abs(m - noteStrokes.lastM) > 12.5; }
   det.forEach(function (d) {
     var best = null, bd = 0.75;
     for (j = 0; j < ntracks.length; j++) { var dd = Math.abs(d.m - ntracks[j].n); if (dd < bd && !ntracks[j].hit) { bd = dd; best = ntracks[j]; } }
     if (best) { best.last = now; best.cnt++; best.hit = true; best.act = d.m; }
-    else ntracks.push({ n: Math.round(d.m), last: now, cnt: 1, hit: true, act: d.m, lab: false, pva: null });
+    else ntracks.push({ n: Math.round(d.m), last: now, cnt: 1, need: multi ? 4 : jump(d.m) ? 7 : 3, hit: true, act: d.m, lab: false, pva: null });
   });
   var u1 = lead(), u0 = u1 - sgn() * (s + 0.6), keep = [], sp = ext() * 0.9 / (NR.hi - NR.lo), wpx = clamp(sp * 0.85, 3, 10);
   ntracks.forEach(function (t) {
     t.hit = false;
     if (now - t.last > 0.11) return;
     keep.push(t);
-    if (t.cnt < 3) return;
+    if (!noteShown(t)) return;
+    if (!multi) { noteStrokes.at = now; noteStrokes.lastM = t.n; }
     var v = noteV(t.n), col = noteCol(t.n);
     if (s > 0) {
       g.lineCap = 'butt';
@@ -742,7 +782,7 @@ function stopSource(msg) {
   if (Eng.el) { try { Eng.el.pause(); } catch (e) {} if (Eng.el.parentNode) Eng.el.parentNode.removeChild(Eng.el); Eng.el = null; }
   if (Eng.url) { try { URL.revokeObjectURL(Eng.url); } catch (e) {} Eng.url = null; }
   if (Eng.node) { try { Eng.node.disconnect(); } catch (e) {} Eng.node = null; }
-  if (Eng.an) { try { Eng.an.disconnect(); } catch (e) {} Eng.an = null; }
+  if (Eng.an) { try { Eng.an.disconnect(); Eng.anL.disconnect(); } catch (e) {} Eng.an = Eng.anL = null; }
   fileRow.hidden = true; bStop.hidden = true;
   ['bMic', 'bShare', 'bFile', 'bTune'].forEach(function (id) { $(id).classList.remove('on'); });
   if (msg) setStatus(msg);
@@ -751,6 +791,7 @@ function attach(node, monitor, label, btn) {
   var an = Eng.ctx.createAnalyser();
   an.fftSize = Eng.N; an.smoothingTimeConstant = 0.35; an.minDecibels = -120; an.maxDecibels = -10;
   Eng.an = an; Eng.node = node; Eng.sr = Eng.ctx.sampleRate;
+  var anL = Eng.ctx.createAnalyser(); anL.fftSize = Eng.NL; anL.smoothingTimeConstant = 0; Eng.anL = anL; node.connect(anL); // long window: tells neighbouring low notes apart
   node.connect(an); if (monitor) an.connect(Eng.ctx.destination);
   prepBins(); resetFeatures(); Eng.active = true; bStop.hidden = false;
   $(btn).classList.add('on'); setStatus(label);
@@ -991,7 +1032,7 @@ applyLayout();
 elMode.addEventListener('change', function () {
   S.mode = elMode.value; store.set('mode', S.mode); vtrack.has = false; ntracks = [];
   if (S.mode === 'note1') setStatus('Note lines: sing, hum or whistle one note at a time. Each sustained note becomes a solid line.');
-  else if (S.mode === 'notes') setStatus('Note lines: several notes at once. Works best with whistling and instruments above about 200 Hz.');
+  else if (S.mode === 'notes') setStatus('Note lines: several notes at once. Clearest with a few instruments; in a full mix, quieter notes get skipped.');
 });
 var elRange = $('range'); elRange.value = S.range; if (!elRange.value) { S.range = 'wide'; elRange.value = 'wide'; } setRange(S.range);
 elRange.addEventListener('change', function () { S.range = elRange.value; store.set('range', S.range); setRange(S.range); ntracks = []; });
